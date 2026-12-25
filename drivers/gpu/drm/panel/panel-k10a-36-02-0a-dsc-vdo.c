@@ -86,41 +86,48 @@ extern int get_panel_dead_flag(void);
 #define PHYSICAL_WIDTH              70200
 #define PHYSICAL_HEIGHT             152100
 
-#define DATA_RATE                   834
-#define HSA                         10
-#define HBP                         8
-#define VSA                         10
-#define VBP                         10
+#define DATA_RATE                   932
+#define HSA                         11
+#define HBP                         10
+#define VSA                         11
+#define VBP                         11
 
-#define LP_MODE0_VFP                549
+#define LP_MODE0_VFP                561
 #define LP_MODE0_FPS                50
 
-#define LP_MODE1_VFP                673
+#define LP_MODE1_VFP                686
 #define LP_MODE1_FPS                48
 
-#define LP_MODE2_VFP                2528
+#define LP_MODE2_VFP                2550
 #define LP_MODE2_FPS                30
 
 /*Parameter setting for mode 0 Start*/
 #define MODE_0_FPS                  60
-#define MODE_0_VFP                  54
-#define MODE_0_HFP                  484
-#define MODE_0_DATA_RATE            834
+#define MODE_0_VFP                  64
+#define MODE_0_HFP                  585
+#define MODE_0_DATA_RATE            932
 /*Parameter setting for mode 0 End*/
 
 /*Parameter setting for mode 1 Start*/
 #define MODE_1_FPS                  90
-#define MODE_1_VFP                  54
-#define MODE_1_HFP                  174
-#define MODE_1_DATA_RATE            834
+#define MODE_1_VFP                  64
+#define MODE_1_HFP                  241
+#define MODE_1_DATA_RATE            932
 /*Parameter setting for mode 1 End*/
 
 /*Parameter setting for mode 2 Start*/
 #define MODE_2_FPS                  120
-#define MODE_2_VFP                  54
-#define MODE_2_HFP                  20
-#define MODE_2_DATA_RATE            834
+#define MODE_2_VFP                  64
+#define MODE_2_HFP                  69
+#define MODE_2_DATA_RATE            932
 /*Parameter setting for mode 2 End*/
+
+/*Parameter setting for mode 3 Start*/
+#define MODE_3_FPS                  132
+#define MODE_3_VFP                  64
+#define MODE_3_HFP                  22
+#define MODE_3_DATA_RATE            932
+/*Parameter setting for mode 3 End*/
 
 #define DSC_ENABLE                  1
 #define DSC_VER                     17
@@ -384,6 +391,27 @@ static void lcm_panel_init(struct drm_panel *panel)
 	usleep_range(10 * 1000, 15 * 1000);
 	devm_gpiod_put(ctx->dev, ctx->reset_gpio);
 
+#if HFP_SUPPORT
+	{
+		size_t i;
+		u8 fps_reg = 0x22;
+
+		if (current_fps == 120 || current_fps == MODE_3_FPS)
+			fps_reg = 0x20;
+		else if (current_fps == 90)
+			fps_reg = 0x21;
+
+		for (i = 2; i < ARRAY_SIZE(lcm_init_setting); i++) {
+			if (lcm_init_setting[i - 2].cmd == 0xFF &&
+			    lcm_init_setting[i - 2].para_list[0] == 0x25 &&
+			    lcm_init_setting[i - 1].cmd == 0xFB &&
+			    lcm_init_setting[i].cmd == 0x18) {
+				lcm_init_setting[i].para_list[0] = fps_reg;
+				break;
+			}
+		}
+	}
+#endif
 	push_table(ctx, lcm_init_setting, sizeof(lcm_init_setting) / sizeof(struct LCM_setting_table));
 
 	pr_info("%s- k10a-36-02-0a\n", __func__);
@@ -770,9 +798,22 @@ static const struct drm_display_mode performance_mode1 = {
 	.vrefresh = MODE_2_FPS,
 };
 
+static const struct drm_display_mode performance_mode2 = {
+	.clock = 443360,
+	.hdisplay = FRAME_WIDTH,
+	.hsync_start = FRAME_WIDTH + MODE_3_HFP,			//HFP
+	.hsync_end = FRAME_WIDTH + MODE_3_HFP + HSA,		//HSA
+	.htotal = FRAME_WIDTH + MODE_3_HFP + HSA + HBP,		//HBP
+	.vdisplay = FRAME_HEIGHT,
+	.vsync_start = FRAME_HEIGHT + MODE_3_VFP,			//VFP
+	.vsync_end = FRAME_HEIGHT + MODE_3_VFP + VSA,		//VSA
+	.vtotal = FRAME_HEIGHT + MODE_3_VFP + VSA + VBP,	//VBP
+	.vrefresh = MODE_3_FPS,
+};
+
 #if defined(CONFIG_MTK_PANEL_EXT)
 static struct mtk_panel_params ext_params_30hz = {
-	.pll_clk = 417,
+	.pll_clk = 466,
 	.cust_esd_check = 0,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -841,7 +882,7 @@ static struct mtk_panel_params ext_params_30hz = {
 	/* following MIPI hopping parameter might cause screen mess */
 	.dyn = {
 		.switch_en = 0,
-		.pll_clk = 417,
+		.pll_clk = 466,
 		.vfp_lp_dyn = LP_MODE2_VFP,
 		.hfp = MODE_0_HFP,
 		.vfp = LP_MODE2_VFP,
@@ -849,7 +890,7 @@ static struct mtk_panel_params ext_params_30hz = {
 };
 
 static struct mtk_panel_params ext_params_48hz = {
-	.pll_clk = 417,
+	.pll_clk = 466,
 	.cust_esd_check = 0,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -918,7 +959,7 @@ static struct mtk_panel_params ext_params_48hz = {
 	/* following MIPI hopping parameter might cause screen mess */
 	.dyn = {
 		.switch_en = 0,
-		.pll_clk = 417,
+		.pll_clk = 466,
 		.vfp_lp_dyn = LP_MODE1_VFP,
 		.hfp = MODE_0_HFP,
 		.vfp = LP_MODE1_VFP,
@@ -926,7 +967,7 @@ static struct mtk_panel_params ext_params_48hz = {
 };
 
 static struct mtk_panel_params ext_params_50hz = {
-	.pll_clk = 417,
+	.pll_clk = 466,
 	.cust_esd_check = 0,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -995,7 +1036,7 @@ static struct mtk_panel_params ext_params_50hz = {
 	/* following MIPI hopping parameter might cause screen mess */
 	.dyn = {
 		.switch_en = 0,
-		.pll_clk = 417,
+		.pll_clk = 466,
 		.vfp_lp_dyn = LP_MODE0_VFP,
 		.hfp = MODE_0_HFP,
 		.vfp = LP_MODE0_VFP,
@@ -1003,7 +1044,7 @@ static struct mtk_panel_params ext_params_50hz = {
 };
 
 static struct mtk_panel_params ext_params = {
-	.pll_clk = 417,
+	.pll_clk = 466,
 	.cust_esd_check = 0,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -1076,15 +1117,15 @@ static struct mtk_panel_params ext_params = {
 	/* following MIPI hopping parameter might cause screen mess */
 	.dyn = {
 		.switch_en = 0,
-		.pll_clk = 417,
+		.pll_clk = 466,
 		.vfp_lp_dyn = 4178,
 		.hfp = MODE_0_HFP,
-		.vfp = 54,
+		.vfp = 64,
 	},
 };
 
 static struct mtk_panel_params ext_params_90hz = {
-	.pll_clk = 417,
+	.pll_clk = 466,
 	.cust_esd_check = 0,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -1157,15 +1198,15 @@ static struct mtk_panel_params ext_params_90hz = {
 	/* following MIPI hopping parameter might cause screen mess */
 	.dyn = {
 		.switch_en = 0,
-		.pll_clk = 417,
+		.pll_clk = 466,
 		.vfp_lp_dyn = 2528,
 		.hfp = MODE_1_HFP,
-		.vfp = 54,
+		.vfp = 64,
 	},
 };
 
 static struct mtk_panel_params ext_params_120hz = {
-	.pll_clk = 417,
+	.pll_clk = 466,
 	.cust_esd_check = 0,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -1234,10 +1275,87 @@ static struct mtk_panel_params ext_params_120hz = {
 	/* following MIPI hopping parameter might cause screen mess */
 	.dyn = {
 		.switch_en = 0,
-		.pll_clk = 417,
+		.pll_clk = 466,
 		.vfp_lp_dyn = 2528,
 		.hfp = MODE_2_HFP,
-		.vfp = 54,
+		.vfp = 64,
+	},
+};
+
+static struct mtk_panel_params ext_params_132hz = {
+	.pll_clk = 466,
+	.cust_esd_check = 0,
+	.esd_check_enable = 1,
+	.lcm_esd_check_table[0] = {
+		.cmd = 0x0A, .count = 1, .para_list[0] = 0x9C,
+	},
+	.is_cphy = 0,
+	.lcm_color_mode = MTK_DRM_COLOR_MODE_DISPLAY_P3,
+	.physical_width_um = 68785,
+	.physical_height_um = 152856,
+	.output_mode = MTK_PANEL_DSC_SINGLE_PORT,
+	.dsc_params = {
+		.enable                =  DSC_ENABLE,
+		.ver                   =  DSC_VER,
+		.slice_mode            =  DSC_SLICE_MODE,
+		.rgb_swap              =  DSC_RGB_SWAP,
+		.dsc_cfg               =  DSC_DSC_CFG,
+		.rct_on                =  DSC_RCT_ON,
+		.bit_per_channel       =  DSC_BIT_PER_CHANNEL,
+		.dsc_line_buf_depth    =  DSC_DSC_LINE_BUF_DEPTH,
+		.bp_enable             =  DSC_BP_ENABLE,
+		.bit_per_pixel         =  DSC_BIT_PER_PIXEL,
+		.pic_height            =  FRAME_HEIGHT,
+		.pic_width             =  FRAME_WIDTH,
+		.slice_height          =  DSC_SLICE_HEIGHT,
+		.slice_width           =  DSC_SLICE_WIDTH,
+		.chunk_size            =  DSC_CHUNK_SIZE,
+		.xmit_delay            =  DSC_XMIT_DELAY,
+		.dec_delay             =  DSC_DEC_DELAY,
+		.scale_value           =  DSC_SCALE_VALUE,
+		.increment_interval    =  DSC_INCREMENT_INTERVAL,
+		.decrement_interval    =  DSC_DECREMENT_INTERVAL,
+		.line_bpg_offset       =  DSC_LINE_BPG_OFFSET,
+		.nfl_bpg_offset        =  DSC_NFL_BPG_OFFSET,
+		.slice_bpg_offset      =  DSC_SLICE_BPG_OFFSET,
+		.initial_offset        =  DSC_INITIAL_OFFSET,
+		.final_offset          =  DSC_FINAL_OFFSET,
+		.flatness_minqp        =  DSC_FLATNESS_MINQP,
+		.flatness_maxqp        =  DSC_FLATNESS_MAXQP,
+		.rc_model_size         =  DSC_RC_MODEL_SIZE,
+		.rc_edge_factor        =  DSC_RC_EDGE_FACTOR,
+		.rc_quant_incr_limit0  =  DSC_RC_QUANT_INCR_LIMIT0,
+		.rc_quant_incr_limit1  =  DSC_RC_QUANT_INCR_LIMIT1,
+		.rc_tgt_offset_hi      =  DSC_RC_TGT_OFFSET_HI,
+		.rc_tgt_offset_lo      =  DSC_RC_TGT_OFFSET_LO,
+		},
+	.data_rate = DATA_RATE,
+#ifdef CONFIG_MTK_ROUND_CORNER_SUPPORT
+	.round_corner_en=1,
+	.corner_pattern_height=ROUND_CORNER_H_TOP,
+	.corner_pattern_height_bot=ROUND_CORNER_H_BOT,
+	.corner_pattern_tp_size_l = sizeof(top_rc_pattern_l),
+	.corner_pattern_lt_addr_l = (void *)top_rc_pattern_l,
+	.corner_pattern_tp_size_r = sizeof(top_rc_pattern_r),
+	.corner_pattern_lt_addr_r = (void *)top_rc_pattern_r,
+#endif
+	.vfp_low_power = 2528,//idle 60hz
+	.lfr_enable = 0,
+	.lfr_minimum_fps = 60,
+	.dyn_fps = {
+		.switch_en = 1,
+		.vact_timing_fps = 132,
+		.dfps_cmd_table[0] = {0, 2, {0xFF, 0x25} },
+		.dfps_cmd_table[1] = {0, 2, {0xFB, 0x01} },
+		.dfps_cmd_table[2] = {0, 2, {0x18, 0x20} },
+	},
+	/* following MIPI hopping parameter might cause screen mess */
+	.dyn = {
+		.switch_en = 0,
+		.pll_clk = 466,
+		.vfp_lp_dyn = 2528,
+		.hfp = MODE_3_HFP,
+		.vfp = 64,
 	},
 };
 
@@ -1365,6 +1483,11 @@ static int mtk_panel_ext_param_set(struct drm_panel *panel, unsigned int mode)
 #if HFP_SUPPORT
 		current_fps = 120;
 #endif
+	} else if (m->vrefresh == MODE_3_FPS) {
+		ext->params = &ext_params_132hz;
+#if HFP_SUPPORT
+		current_fps = 132;
+#endif
 	} else if (m->vrefresh == LP_MODE0_FPS) {
 		ext->params = &ext_params_50hz;
 #if HFP_SUPPORT
@@ -1429,7 +1552,7 @@ static int mode_switch(struct drm_panel *panel, unsigned int cur_mode,
 		mode_switch_to_60(panel);
 	} else if (m->vrefresh == 90) { /* 1200 switch to 60 */
 		mode_switch_to_90(panel);
-	} else if (m->vrefresh == 120) { /* 1200 switch to 60 */
+	} else if (m->vrefresh == 120 || m->vrefresh == MODE_3_FPS) { /* 120/132hz */
 		mode_switch_to_120(panel);
 	} else
 		ret = 1;
@@ -1539,6 +1662,7 @@ static int lcm_get_modes(struct drm_panel *panel)
 	struct drm_display_mode *mode4;
 	struct drm_display_mode *mode5;
 	struct drm_display_mode *mode6;
+	struct drm_display_mode *mode7;
 
 	/* 60hz */
 	mode1 = drm_mode_duplicate(panel->drm, &default_mode);
@@ -1617,6 +1741,19 @@ static int lcm_get_modes(struct drm_panel *panel)
 	drm_mode_set_name(mode6);
 	mode6->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
 	drm_mode_probed_add(panel->connector, mode6);
+
+	/* 132hz */
+	mode7 = drm_mode_duplicate(panel->drm, &performance_mode2);
+	if (!mode7) {
+		dev_info(panel->drm->dev, "failed to add mode %ux%ux@%u\n",
+			 performance_mode2.hdisplay, performance_mode2.vdisplay,
+			 performance_mode2.vrefresh);
+		return -ENOMEM;
+	}
+
+	drm_mode_set_name(mode7);
+	mode7->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_probed_add(panel->connector, mode7);
 
 	panel->connector->display_info.width_mm = 71;
 	panel->connector->display_info.height_mm = 153;
