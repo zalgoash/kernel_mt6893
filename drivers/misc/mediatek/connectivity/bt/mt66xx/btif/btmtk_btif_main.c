@@ -973,6 +973,7 @@ int btmtk_cif_rx_packet_handler(struct hci_dev *hdev, struct sk_buff *skb)
 #if (USE_DEVICE_NODE == 0)
 	err = hci_recv_frame(hdev, skb);
 #else
+	btmtk_raw_tap_rx(skb);
 	err = rx_skb_enqueue(skb);
 #endif
 	return err;
@@ -1152,6 +1153,9 @@ int32_t btmtk_send_data(struct hci_dev *hdev, uint8_t *buf, uint32_t count)
 	struct btmtk_dev *bdev = hci_get_drvdata(hdev);
 	struct btmtk_btif_dev *cif_dev = bdev->cif_dev;
 
+	if (!buf || count == 0)
+		return -EINVAL;
+
 	skb = alloc_skb(count + BT_SKB_RESERVE, GFP_KERNEL);
 	if (skb == NULL) {
 		BTMTK_ERR("%s allocate skb failed!!", __func__);
@@ -1164,6 +1168,9 @@ int32_t btmtk_send_data(struct hci_dev *hdev, uint8_t *buf, uint32_t count)
 	memcpy(skb->data, buf, count);
 	skb->len = count;
 
+#if (USE_DEVICE_NODE == 1)
+	btmtk_raw_tap_tx(buf, count);
+#endif
 	skb_queue_tail(&cif_dev->tx_queue, skb);
 	wake_up_interruptible(&cif_dev->tx_waitq);
 
@@ -1423,21 +1430,24 @@ int btmtk_btif_internal_trx (uint8_t *buf, uint32_t count,
 									bool is_blocking)
 {
 	struct btmtk_btif_dev *cif_dev = (struct btmtk_btif_dev *)g_sbdev->cif_dev;
+	unsigned long flags;
 
-	spin_lock_irqsave(&cif_dev->internal_trx.lock, cif_dev->internal_trx.flag);
+	if (!buf || count < 3 || count > 256) {
+		BTMTK_ERR("invalid internal trx command length: %u", count);
+		return -EINVAL;
+	}
+
+	spin_lock_irqsave(&cif_dev->internal_trx.lock, flags);
 	if (cif_dev->internal_trx.cb) {
+		spin_unlock_irqrestore(&cif_dev->internal_trx.lock, flags);
 		BTMTK_ERR("unable to do internal trx before previous trx done");
-		return -1;
+		return -EBUSY;
 	}
 	cif_dev->internal_trx.cb = cb;
-	spin_unlock_irqrestore(&cif_dev->internal_trx.lock, cif_dev->internal_trx.flag);
+	spin_unlock_irqrestore(&cif_dev->internal_trx.lock, flags);
 
-	cif_dev->internal_trx.opcode = *(buf + 1) + (*(buf + 2) << 8);
+	cif_dev->internal_trx.opcode = buf[1] + (buf[2] << 8);
 	cif_dev->internal_trx.send_to_stack = send_to_stack;
-	if (count > 256) {
-		BTMTK_ERR("internal command buffer larger than provided");
-		return -1;
-	}
 	memcpy(cif_dev->internal_trx.buf, buf, count);
 	cif_dev->internal_trx.buf_len = count;
 	BTMTK_INFO_RAW(buf, count, "[internal trx] len[%d] TX: ", count);
@@ -1491,7 +1501,7 @@ int btmtk_btif_event_filter(struct btmtk_dev *bdev, struct sk_buff *skb)
 	}
 
 	/* handle command complete evt if callback is registered */
-	if (cif_dev->internal_trx.cb != NULL) {
+	if (cif_dev->internal_trx.cb != NULL && skb->len >= 5) {
 		if (skb->data[0] == HCI_EVT_COMPLETE_EVT && \
 			cif_dev->internal_trx.opcode == skb->data[3] + (skb->data[4] << 8)) {
 			BTMTK_INFO_RAW(skb->data, (int)skb->len, "[internal trx] len[%d] RX: ", (int)skb->len);

@@ -513,6 +513,10 @@ int32_t btmtk_intcmd_wmt_blank_status(struct hci_dev *hdev, int32_t blank);
 int32_t btmtk_intcmd_wmt_utc_sync(void);
 int32_t btmtk_intcmd_set_fw_log(uint8_t flag);
 int32_t btmtk_send_data(struct hci_dev *hdev, uint8_t *buf, uint32_t count);
+#if (USE_DEVICE_NODE == 1)
+void btmtk_raw_tap_tx(const uint8_t *buf, uint32_t count);
+void btmtk_raw_tap_rx(struct sk_buff *skb);
+#endif
 bool bt_pwrctrl_support(void);
 void bt_pwrctrl_pre_on(void);
 void bt_pwrctrl_post_off(void);

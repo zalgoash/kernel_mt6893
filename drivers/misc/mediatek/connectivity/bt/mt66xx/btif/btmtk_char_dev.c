@@ -7,6 +7,9 @@
 #include "btmtk_chip_if.h"
 #include "btmtk_fw_log.h"
 #include "btmtk_dbg_tp_evt_if.h"
+#include <linux/miscdevice.h>
+#include <linux/mutex.h>
+#include <net/bluetooth/hci_core.h>
 
 MODULE_LICENSE("Dual BSD/GPL");
 
@@ -176,6 +179,178 @@ static void BT_event_cb(void)
 	wake_up(&BT_wq);
 	ftrace_print("%s wake_up triggered", __func__);
 }
+
+
+static DEFINE_MUTEX(ioc_mtx);
+
+#define BT_RAW_RX_QUEUE_MAX	(128)
+static struct hci_dev *bt_mon_hdev;
+static struct sk_buff_head bt_raw_rx_q;
+static DECLARE_WAIT_QUEUE_HEAD(bt_raw_wq);
+static atomic_t bt_raw_open_cnt = ATOMIC_INIT(0);
+static bool bt_raw_registered;
+
+static int bt_mon_dummy_open(struct hci_dev *hdev)
+{
+	/* Never power on or touch soc3_0 hardware from hci_power_on */
+	return -ENODEV;
+}
+
+static int bt_mon_dummy_close(struct hci_dev *hdev) { return 0; }
+static int bt_mon_dummy_flush(struct hci_dev *hdev) { return 0; }
+static int bt_mon_dummy_send(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	kfree_skb(skb);
+	return -EOPNOTSUPP;
+}
+
+void btmtk_raw_tap_tx(const uint8_t *buf, uint32_t count)
+{
+	struct sk_buff *skb;
+
+	if (!bt_mon_hdev || !buf || count <= 1)
+		return;
+
+	skb = alloc_skb(count - 1, GFP_ATOMIC);
+	if (!skb)
+		return;
+
+	hci_skb_pkt_type(skb) = buf[0];
+	bt_cb(skb)->incoming = 0;
+	memcpy(skb_put(skb, count - 1), buf + 1, count - 1);
+	hci_send_to_monitor(bt_mon_hdev, skb);
+	kfree_skb(skb);
+}
+
+void btmtk_raw_tap_rx(struct sk_buff *skb)
+{
+	struct sk_buff *cskb;
+
+	if (!skb || skb->len == 0)
+		return;
+
+	if (bt_mon_hdev) {
+		bt_cb(skb)->incoming = 1;
+		hci_send_to_monitor(bt_mon_hdev, skb);
+	}
+
+	if (atomic_read(&bt_raw_open_cnt) > 0) {
+		if (skb_queue_len(&bt_raw_rx_q) >= BT_RAW_RX_QUEUE_MAX)
+			kfree_skb(skb_dequeue(&bt_raw_rx_q));
+
+		cskb = alloc_skb(skb->len + 1, GFP_ATOMIC);
+		if (cskb) {
+			*(uint8_t *)skb_put(cskb, 1) = hci_skb_pkt_type(skb);
+			memcpy(skb_put(cskb, skb->len), skb->data, skb->len);
+			skb_queue_tail(&bt_raw_rx_q, cskb);
+			wake_up_interruptible(&bt_raw_wq);
+		}
+	}
+}
+
+static int bt_raw_open(struct inode *inode, struct file *file)
+{
+	atomic_inc(&bt_raw_open_cnt);
+	return 0;
+}
+
+static int bt_raw_release(struct inode *inode, struct file *file)
+{
+	if (atomic_dec_and_test(&bt_raw_open_cnt))
+		skb_queue_purge(&bt_raw_rx_q);
+	return 0;
+}
+
+static unsigned int bt_raw_poll(struct file *filp, poll_table *wait)
+{
+	unsigned int mask = POLLOUT | POLLWRNORM;
+
+	poll_wait(filp, &bt_raw_wq, wait);
+	if (!skb_queue_empty(&bt_raw_rx_q))
+		mask |= POLLIN | POLLRDNORM;
+	return mask;
+}
+
+static ssize_t bt_raw_read(struct file *filp, char __user *buf,
+			   size_t count, loff_t *f_pos)
+{
+	struct sk_buff *skb;
+	ssize_t len;
+	int ret;
+
+	for (;;) {
+		skb = skb_dequeue(&bt_raw_rx_q);
+		if (skb)
+			break;
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(bt_raw_wq, !skb_queue_empty(&bt_raw_rx_q));
+		if (ret)
+			return ret;
+	}
+
+	if (count < skb->len) {
+		skb_queue_head(&bt_raw_rx_q, skb);
+		return -EMSGSIZE;
+	}
+
+	len = skb->len;
+	if (copy_to_user(buf, skb->data, len))
+		len = -EFAULT;
+	kfree_skb(skb);
+	return len;
+}
+
+static ssize_t bt_raw_write(struct file *filp, const char __user *buf,
+			    size_t count, loff_t *f_pos)
+{
+	struct btmtk_btif_dev *cif_dev;
+	uint8_t *tmp;
+	int ret;
+
+	if (!g_sbdev || !g_sbdev->hdev || !g_sbdev->cif_dev)
+		return -ENODEV;
+	if (rstflag != CHIP_RESET_NONE)
+		return -EIO;
+	cif_dev = (struct btmtk_btif_dev *)g_sbdev->cif_dev;
+	if (cif_dev->bt_state != FUNC_ON)
+		return -ENETDOWN;
+	if (count < 2 || count > BT_BUFFER_SIZE)
+		return -EINVAL;
+
+	tmp = kmalloc(count, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+	if (copy_from_user(tmp, buf, count)) {
+		kfree(tmp);
+		return -EFAULT;
+	}
+	if (tmp[0] != HCI_COMMAND_PKT && tmp[0] != HCI_ACLDATA_PKT &&
+	    tmp[0] != HCI_SCODATA_PKT) {
+		kfree(tmp);
+		return -EINVAL;
+	}
+
+	ret = btmtk_send_data(g_sbdev->hdev, tmp, count);
+	kfree(tmp);
+	return ret < 0 ? ret : (ssize_t)count;
+}
+
+static const struct file_operations bt_raw_fops = {
+	.owner = THIS_MODULE,
+	.open = bt_raw_open,
+	.release = bt_raw_release,
+	.read = bt_raw_read,
+	.write = bt_raw_write,
+	.poll = bt_raw_poll,
+};
+
+static struct miscdevice bt_raw_miscdev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "bt_raw",
+	.fops = &bt_raw_fops,
+	.mode = 0600,
+};
 
 static unsigned int BT_poll(struct file *filp, poll_table *wait)
 {
@@ -412,6 +587,8 @@ int _ioctl_copy_evt_to_buf(uint8_t *buf, int len)
 {
 	BTMTK_INFO("%s", __func__);
 	memset(ioc_buf, 0x00, sizeof(ioc_buf));
+	if (!buf || len <= 0 || len > IOCTL_BT_HOST_INTTRX_SIZE - 1)
+		return -EINVAL;
 	ioc_buf[0] = 0x04; // evt packet type
 	memcpy(ioc_buf + 1, buf, len); // copy evt to ioctl buffer
 	BTMTK_INFO_RAW(ioc_buf, len + 1, "%s: len[%d] RX: ", __func__, len + 1);
@@ -423,6 +600,7 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 	int32_t retval = 0;
 	BTMTK_INFO("%s: cmd[0x%08x]", __func__, cmd);
 
+	mutex_lock(&ioc_mtx);
 	memset(ioc_buf, 0x00, sizeof(ioc_buf));
 	switch (cmd) {
 	case COMBO_IOCTL_BT_HOST_DEBUG:
@@ -444,7 +622,11 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 		if (copy_from_user(ioc_buf, (uint8_t __user*)arg, IOCTL_BT_HOST_INTTRX_SIZE))
 			retval = -EFAULT;
 		else {
-			BTMTK_INFO_RAW(ioc_buf, ioc_buf[3] + 4, "%s: len[%d] TX: ", __func__, ioc_buf[3] + 4);
+			{
+				size_t tx_len = min_t(size_t, (size_t)ioc_buf[3] + 4,
+						      IOCTL_BT_HOST_INTTRX_SIZE);
+				BTMTK_INFO_RAW(ioc_buf, tx_len, "%s: len[%zu] TX: ", __func__, tx_len);
+			}
 			/* DynamicAdjustTxPower function */
 			if (ioc_buf[0] == 0x01 && ioc_buf[1] == 0x2D && ioc_buf[2] == 0xFC) {
 				if (btmtk_inttrx_DynamicAdjustTxPower(ioc_buf[4], ioc_buf[5], _ioctl_copy_evt_to_buf, TRUE) == 0) {
@@ -459,6 +641,7 @@ static long BT_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long
 		break;
 	}
 
+	mutex_unlock(&ioc_mtx);
 	return retval;
 }
 
@@ -565,6 +748,28 @@ int BT_init(void)
 	if (IS_ERR(BT_dev))
 		goto create_node_error;
 
+	skb_queue_head_init(&bt_raw_rx_q);
+	if (misc_register(&bt_raw_miscdev) == 0)
+		bt_raw_registered = true;
+	else
+		BTMTK_WARN("failed to register /dev/bt_raw");
+
+	bt_mon_hdev = hci_alloc_dev();
+	if (bt_mon_hdev) {
+		bt_mon_hdev->bus = HCI_VIRTUAL;
+		bt_mon_hdev->dev_type = HCI_PRIMARY;
+		bt_mon_hdev->open = bt_mon_dummy_open;
+		bt_mon_hdev->close = bt_mon_dummy_close;
+		bt_mon_hdev->flush = bt_mon_dummy_flush;
+		bt_mon_hdev->send = bt_mon_dummy_send;
+		set_bit(HCI_QUIRK_RAW_DEVICE, &bt_mon_hdev->quirks);
+		if (hci_register_dev(bt_mon_hdev) < 0) {
+			BTMTK_WARN("failed to register bt_mon hci_dev");
+			hci_free_dev(bt_mon_hdev);
+			bt_mon_hdev = NULL;
+		}
+	}
+
 	BTMTK_INFO("%s driver(major %d) installed", BT_DRIVER_NAME, BT_major);
 	return 0;
 
@@ -587,6 +792,17 @@ alloc_error:
 void BT_exit(void)
 {
 	dev_t dev = MKDEV(BT_major, 0);
+
+	if (bt_mon_hdev) {
+		hci_unregister_dev(bt_mon_hdev);
+		hci_free_dev(bt_mon_hdev);
+		bt_mon_hdev = NULL;
+	}
+	if (bt_raw_registered) {
+		misc_deregister(&bt_raw_miscdev);
+		bt_raw_registered = false;
+	}
+	skb_queue_purge(&bt_raw_rx_q);
 
 	if (BT_dev && !IS_ERR(BT_dev)) {
 		device_destroy(BT_class, dev);
