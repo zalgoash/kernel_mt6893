@@ -6646,6 +6646,52 @@ struct wireless_dev *mtk_cfg_add_iface(struct wiphy *wiphy,
 		return ERR_PTR(-EFAULT);
 	}
 
+#if CFG_SUPPORT_SNIFFER
+	if (type == NL80211_IFTYPE_MONITOR) {
+		struct net_device *prMonDev;
+		struct wireless_dev *prWdev;
+
+		if (READ_ONCE(prGlueInfo->prMonDevHandler))
+			return ERR_PTR(-EBUSY);
+
+		prWdev = kzalloc(sizeof(*prWdev), GFP_KERNEL);
+		if (!prWdev)
+			return ERR_PTR(-ENOMEM);
+
+		prMonDev = alloc_netdev_mq(sizeof(struct NETDEV_PRIVATE_GLUE_INFO),
+					   name, name_assign_type,
+					   ether_setup, CFG_MAX_TXQ_NUM);
+		if (!prMonDev) {
+			kfree(prWdev);
+			return ERR_PTR(-ENOMEM);
+		}
+
+		prWdev->wiphy = wiphy;
+		prWdev->iftype = NL80211_IFTYPE_MONITOR;
+		prWdev->netdev = prMonDev;
+		prMonDev->ieee80211_ptr = prWdev;
+		SET_NETDEV_DEV(prMonDev, wiphy_dev(wiphy));
+		((struct NETDEV_PRIVATE_GLUE_INFO *)netdev_priv(prMonDev))->prGlueInfo =
+			prGlueInfo;
+		prMonDev->type = ARPHRD_IEEE80211_RADIOTAP;
+		prMonDev->netdev_ops = wlanGetMonNdevOps();
+		wlanMonSetupFree(prMonDev);
+		netif_carrier_off(prMonDev);
+		netif_tx_stop_all_queues(prMonDev);
+		kalResetStats(prMonDev);
+
+		if (register_netdevice(prMonDev) < 0) {
+			free_netdev(prMonDev);
+			kfree(prWdev);
+			return ERR_PTR(-ENODEV);
+		}
+
+		prGlueInfo->fgIsMonCfg80211 = TRUE;
+		WRITE_ONCE(prGlueInfo->prMonDevHandler, prMonDev);
+		return prWdev;
+	}
+#endif
+
 	/* TODO: error handele for the non-P2P interface */
 
 #if (CFG_ENABLE_WIFI_DIRECT_CFG_80211 == 0)
@@ -6674,6 +6720,30 @@ int mtk_cfg_del_iface(struct wiphy *wiphy,
 		DBGLOG(REQ, WARN, "driver is not ready\n");
 		return -EFAULT;
 	}
+
+#if CFG_SUPPORT_SNIFFER
+	if (wdev && wdev->iftype == NL80211_IFTYPE_MONITOR) {
+		struct net_device *prMonDev = wdev->netdev;
+		struct PARAM_CUSTOM_MONITOR_SET_STRUCT rMonitorSetInfo;
+		uint32_t u4BufLen = 0;
+
+		if (READ_ONCE(prGlueInfo->fgIsEnableMon)) {
+			WRITE_ONCE(prGlueInfo->fgIsEnableMon, FALSE);
+			kalMemZero(&rMonitorSetInfo, sizeof(rMonitorSetInfo));
+			rMonitorSetInfo.ucEnable = 0;
+			rMonitorSetInfo.ucBand = prGlueInfo->ucMonBand ? prGlueInfo->ucMonBand : BAND_2G4;
+			rMonitorSetInfo.ucPriChannel = prGlueInfo->ucMonPriChannel ? prGlueInfo->ucMonPriChannel : 1;
+			kalIoctl(prGlueInfo, wlanoidSetMonitor, &rMonitorSetInfo,
+				 sizeof(rMonitorSetInfo), FALSE, FALSE, TRUE, &u4BufLen);
+		}
+		WRITE_ONCE(prGlueInfo->prMonDevHandler, NULL);
+		prGlueInfo->fgIsMonCfg80211 = FALSE;
+		synchronize_net();
+		if (prMonDev)
+			unregister_netdevice(prMonDev);
+		return 0;
+	}
+#endif
 
 	/* TODO: error handele for the non-P2P interface */
 #if (CFG_ENABLE_WIFI_DIRECT_CFG_80211 == 0)
@@ -6741,6 +6811,9 @@ int mtk_cfg_change_iface(struct wiphy *wiphy,
 		return 0;
 	}
 
+	if (type == NL80211_IFTYPE_MONITOR)
+		return -EOPNOTSUPP;
+
 	netif_carrier_off(ndev);
 	/* stop ap will stop all queue, and kalIndicateStatusAndComplete only do
 	 * netif_carrier_on. So that, the following STA can't send 4-way M2 to
@@ -6799,6 +6872,79 @@ int mtk_cfg_change_iface(struct wiphy *wiphy,
 
 	return 0;
 }
+
+#if CFG_SUPPORT_SNIFFER
+int mtk_cfg_set_monitor_channel(struct wiphy *wiphy,
+				struct cfg80211_chan_def *chandef)
+{
+	struct GLUE_INFO *prGlueInfo = NULL;
+	struct PARAM_CUSTOM_MONITOR_SET_STRUCT rMonitorSetInfo;
+	enum ENUM_BAND eBand;
+	uint8_t ucPriCh, ucWidth, ucSco = CHNL_EXT_SCN;
+	uint8_t ucS1 = 0, ucS2 = 0;
+	uint32_t u4BufLen = 0, rStatus;
+
+	if (!wiphy || !chandef || !chandef->chan)
+		return -EINVAL;
+
+	WIPHY_PRIV(wiphy, prGlueInfo);
+	if (!prGlueInfo || prGlueInfo->u4ReadyFlag == 0)
+		return -EFAULT;
+
+	ucPriCh = (uint8_t)chandef->chan->hw_value;
+	eBand = (chandef->chan->band == NL80211_BAND_5GHZ) ? BAND_5G : BAND_2G4;
+	if (!rlmDomainIsLegalChannel(prGlueInfo->prAdapter, eBand, ucPriCh))
+		return -EINVAL;
+
+	switch (chandef->width) {
+	case NL80211_CHAN_WIDTH_20_NOHT:
+	case NL80211_CHAN_WIDTH_20:
+		ucWidth = CW_20_40MHZ;
+		ucSco = CHNL_EXT_SCN;
+		break;
+	case NL80211_CHAN_WIDTH_40:
+		ucWidth = CW_20_40MHZ;
+		ucSco = (chandef->center_freq1 > chandef->chan->center_freq) ?
+			CHNL_EXT_SCA : CHNL_EXT_SCB;
+		break;
+	case NL80211_CHAN_WIDTH_80:
+		ucWidth = CW_80MHZ;
+		ucS1 = (uint8_t)nicFreq2ChannelNum(chandef->center_freq1 * 1000);
+		break;
+	case NL80211_CHAN_WIDTH_160:
+		ucWidth = CW_160MHZ;
+		ucS2 = (uint8_t)nicFreq2ChannelNum(chandef->center_freq1 * 1000);
+		break;
+	default:
+		ucWidth = CW_20_40MHZ;
+		ucSco = CHNL_EXT_SCN;
+		break;
+	}
+
+	prGlueInfo->ucMonBand = (uint8_t)eBand;
+	prGlueInfo->ucMonPriChannel = ucPriCh;
+	prGlueInfo->ucMonChannelWidth = ucWidth;
+	prGlueInfo->ucMonSco = ucSco;
+	prGlueInfo->ucMonChannelS1 = ucS1;
+	prGlueInfo->ucMonChannelS2 = ucS2;
+
+	if (!READ_ONCE(prGlueInfo->fgIsEnableMon))
+		return 0;
+
+	kalMemZero(&rMonitorSetInfo, sizeof(rMonitorSetInfo));
+	rMonitorSetInfo.ucEnable = 1;
+	rMonitorSetInfo.ucBand = (uint8_t)eBand;
+	rMonitorSetInfo.ucPriChannel = ucPriCh;
+	rMonitorSetInfo.ucSco = ucSco;
+	rMonitorSetInfo.ucChannelWidth = ucWidth;
+	rMonitorSetInfo.ucChannelS1 = ucS1;
+	rMonitorSetInfo.ucChannelS2 = ucS2;
+
+	rStatus = kalIoctl(prGlueInfo, wlanoidSetMonitor, &rMonitorSetInfo,
+			   sizeof(rMonitorSetInfo), FALSE, FALSE, TRUE, &u4BufLen);
+	return (rStatus == WLAN_STATUS_SUCCESS) ? 0 : -EIO;
+}
+#endif
 
 int mtk_cfg_add_key(struct wiphy *wiphy,
 		    struct net_device *ndev, u8 key_index,

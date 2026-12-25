@@ -1457,6 +1457,106 @@ void nicRxProcessGOBroadcastPkt(IN struct ADAPTER
 }
 
 #if CFG_SUPPORT_SNIFFER
+#if (CFG_SUPPORT_CONNAC2X == 1)
+static void nicRxFillRadiotapMCSConnac2x(IN OUT struct MONITOR_RADIOTAP *prMonitorRadiotap,
+					 IN struct SW_RFB *prSwRfb)
+{
+	struct HW_MAC_RX_STS_GROUP_3_V2 *prG3v2 =
+		(struct HW_MAC_RX_STS_GROUP_3_V2 *)prSwRfb->prRxStatusGroup3;
+	struct HW_MAC_RX_STS_GROUP_5 *prG5 =
+		(prSwRfb->ucGroupVLD & BIT(RX_GROUP_VLD_5)) ?
+		prSwRfb->prRxStatusGroup5 : NULL;
+	uint32_t u4P0 = prG3v2->u4RxVector[0];
+	uint32_t u4C0 = prG5 ? prG5->u4RxVector[0] : 0;
+	uint8_t ucFrMode = (u4C0 & CONNAC2X_RX_VT_FR_MODE_MASK) >>
+		CONNAC2X_RX_VT_FR_MODE_OFFSET;
+	uint8_t ucShortGI = (u4C0 & BITS(13, 14)) ? 1 : 0;
+	uint8_t ucRxMode = (u4C0 & CONNAC2X_RX_VT_RX_MODE_MASK) >>
+		CONNAC2X_RX_VT_RX_MODE_OFFSET;
+	uint8_t ucLDPC = (u4P0 & CONNAC2X_RX_VT_LDPC) ? 1 : 0;
+	uint8_t ucSTBC = (u4C0 & CONNAC2X_RX_VT_STBC_MASK) >>
+		CONNAC2X_RX_VT_STBC_OFFSET;
+
+	prMonitorRadiotap->ucMcsKnown = BITS(0, 6);
+	prMonitorRadiotap->ucMcsFlags = ((ucFrMode & 0x3) |
+		(ucShortGI << 2) |
+		(((ucRxMode == TX_RATE_MODE_HTGF) ? 1 : 0) << 3) |
+		(ucLDPC << 4) | ((ucSTBC & 0x3) << 5));
+	prMonitorRadiotap->ucMcsMcs = (uint8_t)(u4P0 & CONNAC2X_RX_VT_RX_RATE_MASK);
+}
+
+static void nicRxFillRadiotapVHTConnac2x(IN OUT struct MONITOR_RADIOTAP *prMonitorRadiotap,
+					 IN struct SW_RFB *prSwRfb)
+{
+	struct HW_MAC_RX_STS_GROUP_3_V2 *prG3v2 =
+		(struct HW_MAC_RX_STS_GROUP_3_V2 *)prSwRfb->prRxStatusGroup3;
+	struct HW_MAC_RX_STS_GROUP_5 *prG5 =
+		(prSwRfb->ucGroupVLD & BIT(RX_GROUP_VLD_5)) ?
+		prSwRfb->prRxStatusGroup5 : NULL;
+	uint32_t u4P0 = prG3v2->u4RxVector[0];
+	uint32_t u4C0 = prG5 ? prG5->u4RxVector[0] : 0;
+	uint8_t ucSTBC, ucShortGI, ucBeamFormed, ucFrMode;
+	uint8_t ucNsts, ucNss, ucMcs, ucLDPC, ucGroupId;
+
+	ucMcs = (uint8_t)(u4P0 & RX_VT_RX_RATE_AC_MASK);
+	ucNsts = (uint8_t)(((u4P0 & CONNAC2X_RX_VT_NSTS_MASK) >>
+			   CONNAC2X_RX_VT_NSTS_OFFSET) + 1);
+	ucBeamFormed = (u4P0 & BIT(10)) ? 1 : 0; /* CONNAC2X PRXV TXBF */
+	ucLDPC = (u4P0 & CONNAC2X_RX_VT_LDPC) ? 1 : 0;
+
+	prMonitorRadiotap->u2VhtKnown = RADIOTAP_VHT_BEAMFORMED_KNOWN;
+	prMonitorRadiotap->ucVhtFlags = (ucBeamFormed << 5);
+	prMonitorRadiotap->ucVhtCoding = ucLDPC ? 1 : 0;
+
+	if (prG5) {
+		ucSTBC = (uint8_t)((u4C0 & CONNAC2X_RX_VT_STBC_MASK) >>
+				   CONNAC2X_RX_VT_STBC_OFFSET);
+		ucShortGI = (u4C0 & CONNAC2X_RX_VT_SHORT_GI_MASK) ? 1 : 0;
+		ucFrMode = (uint8_t)((u4C0 & CONNAC2X_RX_VT_FR_MODE_MASK) >>
+				     CONNAC2X_RX_VT_FR_MODE_OFFSET);
+		ucGroupId = (uint8_t)((u4C0 & CONNAC2X_RX_VT_GROUP_ID_MASK) >>
+				      CONNAC2X_RX_VT_GROUP_ID_OFFSET);
+
+		prMonitorRadiotap->u2VhtKnown |=
+			RADIOTAP_VHT_STBC_KNOWN |
+			RADIOTAP_VHT_GI_KNOWN |
+			RADIOTAP_VHT_BAND_WIDTH_KNOWN |
+			RADIOTAP_VHT_BAND_GROUP_ID_KNOWN;
+
+		prMonitorRadiotap->ucVhtFlags |=
+			(ucSTBC ? 1 : 0) |
+			(ucShortGI << 2);
+
+		switch (ucFrMode) {
+		case RX_VT_FR_MODE_20:
+			prMonitorRadiotap->ucVhtBandwidth = 0;
+			break;
+		case RX_VT_FR_MODE_40:
+			prMonitorRadiotap->ucVhtBandwidth = 1;
+			break;
+		case RX_VT_FR_MODE_80:
+			prMonitorRadiotap->ucVhtBandwidth = 4;
+			break;
+		case RX_VT_FR_MODE_160:
+			prMonitorRadiotap->ucVhtBandwidth = 11;
+			break;
+		default:
+			prMonitorRadiotap->ucVhtBandwidth = 0;
+			break;
+		}
+
+		ucNss = (ucNsts > (ucSTBC ? 1 : 0)) ?
+			(ucNsts - (ucSTBC ? 1 : 0)) : 1;
+		prMonitorRadiotap->ucVhtGroupId = ucGroupId;
+	} else {
+		ucNss = ucNsts;
+	}
+
+	prMonitorRadiotap->aucVhtMcsNss[0] =
+		(uint8_t)((ucMcs << 4) | (ucNss & 0x0F));
+}
+#endif
+
 void nicRxFillRadiotapMCS(IN OUT struct MONITOR_RADIOTAP
 			  *prMonitorRadiotap,
 			  IN struct HW_MAC_RX_STS_GROUP_3 *prRxStatusGroup3)
@@ -1662,6 +1762,22 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 	rRadiotapFieldVendor.aucOUI[2] = aucMtkOui[2];
 	rRadiotapFieldVendor.ucSubNamespace = 0;
 	rRadiotapFieldVendor.u2DataLen = u4VendorNsLen - 6;
+#if (CFG_SUPPORT_CONNAC2X == 1)
+	{
+		struct HW_MAC_RX_STS_GROUP_3_V2 *prG3v2 =
+			(struct HW_MAC_RX_STS_GROUP_3_V2 *)prRxStatusGroup3;
+		struct HW_MAC_RX_STS_GROUP_5 *prG5 =
+			(prSwRfb->ucGroupVLD & BIT(RX_GROUP_VLD_5)) ?
+			prSwRfb->prRxStatusGroup5 : NULL;
+		uint32_t u4C0 = prG5 ? prG5->u4RxVector[0] : 0;
+		rRadiotapFieldVendor.ucData = (uint8_t)((u4C0 &
+			CONNAC2X_RX_VT_FR_MODE_MASK) >>
+			CONNAC2X_RX_VT_FR_MODE_OFFSET);
+		ucRxMode = (uint8_t)((u4C0 &
+			CONNAC2X_RX_VT_RX_MODE_MASK) >>
+			CONNAC2X_RX_VT_RX_MODE_OFFSET);
+	}
+#else
 	/* VHTA1 B0-B1 */
 	rRadiotapFieldVendor.ucData = (((
 		prRxStatusGroup3)->u4RxVector[0]
@@ -1670,6 +1786,7 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 
 	ucRxMode = (((prRxStatusGroup3)->u4RxVector[0] &
 		     RX_VT_RX_MODE_MASK) >> RX_VT_RX_MODE_OFFSET);
+#endif
 
 	if (ucRxMode == RX_VT_VHT_MODE) {
 		u4RadiotapLen = RADIOTAP_LEN_VHT;
@@ -1706,6 +1823,43 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 		rMonitorRadiotap.ucFlags |= BIT(6);
 
 	/* Bit Number 2 RATE */
+#if (CFG_SUPPORT_CONNAC2X == 1)
+	{
+		struct HW_MAC_RX_STS_GROUP_3_V2 *prG3v2 =
+			(struct HW_MAC_RX_STS_GROUP_3_V2 *)prRxStatusGroup3;
+		struct HW_MAC_RX_STS_GROUP_5 *prG5 =
+			(prSwRfb->ucGroupVLD & BIT(RX_GROUP_VLD_5)) ?
+			prSwRfb->prRxStatusGroup5 : NULL;
+		uint32_t u4P0 = prG3v2->u4RxVector[0];
+		uint32_t u4C0 = prG5 ? prG5->u4RxVector[0] : 0;
+
+		if (ucRxMode == RX_VT_LEGACY_CCK || ucRxMode == RX_VT_LEGACY_OFDM) {
+			ucRxRate = u4P0 & BITS(0, 3);
+			rMonitorRadiotap.ucRate = nicGetHwRateByPhyRate(ucRxRate);
+		} else {
+			ucMcs = u4P0 & RX_VT_RX_RATE_AC_MASK;
+			ucFrMode = (u4C0 & CONNAC2X_RX_VT_FR_MODE_MASK) >>
+				CONNAC2X_RX_VT_FR_MODE_OFFSET;
+			ucShortGI = (u4C0 & BITS(13, 14)) ? 1 : 0;
+			ucNsts = (u4P0 & CONNAC2X_RX_VT_NSTS_MASK) >>
+				CONNAC2X_RX_VT_NSTS_OFFSET;
+			ucGroupid = (u4C0 & CONNAC2X_RX_VT_GROUP_ID_MASK) >>
+				CONNAC2X_RX_VT_GROUP_ID_OFFSET;
+
+			if (ucNsts == 0)
+				ucNsts = 1;
+			if (!ucGroupid || ucGroupid == 63)
+				ucNsts += 1;
+
+			if (ucRxMode == RX_VT_MIXED_MODE)
+				ucMcs %= 8;
+			u4PhyRate = nicGetPhyRateByMcsRate(ucMcs, ucFrMode, ucShortGI);
+			if (ucRxMode == RX_VT_MIXED_MODE)
+				u4PhyRate *= ucNsts;
+			rMonitorRadiotap.ucRate = (u4PhyRate > 1275) ? 0xFF : (u4PhyRate / 5);
+		}
+	}
+#else
 	if (ucRxMode == RX_VT_LEGACY_CCK || ucRxMode == RX_VT_LEGACY_OFDM) {
 		/* Bit[2:0] for Legacy CCK, Bit[3:0] for Legacy OFDM */
 		ucRxRate = prRxStatusGroup3->u4RxVector[0] & BITS(0, 3);
@@ -1738,6 +1892,7 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 		else
 			rMonitorRadiotap.ucRate = u4PhyRate / 5;
 	}
+#endif
 
 	/* Bit Number 3 CHANNEL */
 	if (ucRxMode == RX_VT_LEGACY_CCK)
@@ -1763,6 +1918,17 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 #endif
 
 
+#if (CFG_SUPPORT_CONNAC2X == 1)
+	/* Bit Number 5 ANT SIGNAL (from CONNAC2X GROUP_3_V2) */
+	rMonitorRadiotap.ucAntennaSignal =
+		RCPI_TO_dBm(nicRxGetRcpiValueFromRxv(prAdapter, RCPI_MODE_MAX, prSwRfb));
+
+	/* Bit Number 6 ANT NOISE (avoid OOB read past GROUP_3_V2[2]) */
+	rMonitorRadiotap.ucAntennaNoise = (uint8_t)(-95);
+
+	/* Bit Number 11 ANT */
+	rMonitorRadiotap.ucAntenna = 0;
+#else
 	/* Bit Number 5 ANT SIGNAL */
 	rMonitorRadiotap.ucAntennaSignal =
 		RCPI_TO_dBm(HAL_RX_STATUS_GET_RCPI0(prRxStatusGroup3));
@@ -1776,10 +1942,16 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 	/* Bit Number 11 ANT, Invalid for MT6632 and MT7615 */
 	rMonitorRadiotap.ucAntenna = ((
 		prRxStatusGroup3)->u4RxVector[2] & RX_VT_SEL_ANT) ? 1 : 0;
+#endif
 
 	/* Bit Number 19 MCS */
-	if ((u4ItPresent & RADIOTAP_FIELD_MCS))
+	if ((u4ItPresent & RADIOTAP_FIELD_MCS)) {
+#if (CFG_SUPPORT_CONNAC2X == 1)
+		nicRxFillRadiotapMCSConnac2x(&rMonitorRadiotap, prSwRfb);
+#else
 		nicRxFillRadiotapMCS(&rMonitorRadiotap, prRxStatusGroup3);
+#endif
+	}
 
 	/* Bit Number 20 AMPDU */
 	if (prSwRfb->fgIsAmpdu) {
@@ -1789,8 +1961,13 @@ void nicRxProcessMonitorPacket(IN struct ADAPTER *prAdapter,
 	}
 
 	/* Bit Number 21 VHT */
-	if ((u4ItPresent & RADIOTAP_FIELD_VHT))
+	if ((u4ItPresent & RADIOTAP_FIELD_VHT)) {
+#if (CFG_SUPPORT_CONNAC2X == 1)
+		nicRxFillRadiotapVHTConnac2x(&rMonitorRadiotap, prSwRfb);
+#else
 		nicRxFillRadiotapVHT(&rMonitorRadiotap, prRxStatusGroup3);
+#endif
+	}
 
 	prSwRfb->pvHeader -= u4RadiotapLen;
 	kalMemCopy(prSwRfb->pvHeader, &rMonitorRadiotap,

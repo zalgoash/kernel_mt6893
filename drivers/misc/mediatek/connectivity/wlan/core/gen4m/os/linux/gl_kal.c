@@ -1314,10 +1314,16 @@ uint32_t kalRxIndicateOnePkt(IN struct GLUE_INFO
 	if (!prNetDev)
 		prNetDev = prGlueInfo->prDevHandler;
 #if CFG_SUPPORT_SNIFFER
-	if (prGlueInfo->fgIsEnableMon)
-		prNetDev = prGlueInfo->prMonDevHandler;
+	if (READ_ONCE(prGlueInfo->fgIsEnableMon)) {
+		struct net_device *prMonDev = READ_ONCE(prGlueInfo->prMonDevHandler);
+
+		if (prMonDev)
+			prNetDev = prMonDev;
+		else
+			return WLAN_STATUS_FAILURE;
+	}
 #endif
-	if (prNetDev->dev_addr == NULL) {
+	if (!prNetDev || prNetDev->dev_addr == NULL) {
 		DBGLOG(RX, WARN, "dev_addr == NULL\n");
 		return WLAN_STATUS_FAILURE;
 	}
@@ -1375,7 +1381,7 @@ uint32_t kalRxIndicateOnePkt(IN struct GLUE_INFO
 #endif
 
 #if CFG_SUPPORT_SNIFFER
-	if (prGlueInfo->fgIsEnableMon) {
+	if (prNetDev->type == ARPHRD_IEEE80211_RADIOTAP) {
 		skb_reset_mac_header(prSkb);
 		prSkb->ip_summed = CHECKSUM_UNNECESSARY;
 		prSkb->pkt_type = PACKET_OTHERHOST;

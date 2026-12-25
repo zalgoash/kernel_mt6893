@@ -13729,6 +13729,60 @@ wlanoidSetMonitor(IN struct ADAPTER *prAdapter,
 
 	return rWlanStatus;
 }
+
+static uint32_t wlanMonTxDoneCb(IN struct ADAPTER *prAdapter,
+				IN struct MSDU_INFO *prMsduInfo,
+				IN enum ENUM_TX_RESULT_CODE rTxDoneStatus)
+{
+	return WLAN_STATUS_SUCCESS;
+}
+
+uint32_t wlanoidSendRawMonFrame(IN struct ADAPTER *prAdapter,
+				IN void *pvSetBuffer,
+				IN uint32_t u4SetBufferLen,
+				OUT uint32_t *pu4SetInfoLen)
+{
+	struct MSDU_INFO *prMsduInfo;
+	uint8_t ucBssIdx = 0;
+	uint8_t ucMacHdrLen;
+
+	if (!prAdapter || !pvSetBuffer || !pu4SetInfoLen)
+		return WLAN_STATUS_INVALID_DATA;
+
+	if (u4SetBufferLen < 10 || u4SetBufferLen > 2350)
+		return WLAN_STATUS_INVALID_LENGTH;
+
+	if (prAdapter->prGlueInfo && prAdapter->prGlueInfo->prDevHandler) {
+		uint8_t ucIdx = wlanGetBssIdx(prAdapter->prGlueInfo->prDevHandler);
+
+		if (ucIdx < BSSID_NUM)
+			ucBssIdx = ucIdx;
+	}
+
+	if (!GET_BSS_INFO_BY_INDEX(prAdapter, ucBssIdx))
+		return WLAN_STATUS_FAILURE;
+
+	prMsduInfo = cnmMgtPktAlloc(prAdapter,
+				    u4SetBufferLen + MAC_TX_RESERVED_FIELD);
+	if (!prMsduInfo)
+		return WLAN_STATUS_RESOURCES;
+
+	kalMemCopy((uint8_t *)prMsduInfo->prPacket + MAC_TX_RESERVED_FIELD,
+		   pvSetBuffer, u4SetBufferLen);
+
+	ucMacHdrLen = (u4SetBufferLen >= WLAN_MAC_MGMT_HEADER_LEN) ?
+		WLAN_MAC_MGMT_HEADER_LEN : (uint8_t)u4SetBufferLen;
+
+	TX_SET_MMPDU(prAdapter, prMsduInfo, ucBssIdx, STA_REC_INDEX_BMCAST,
+		     ucMacHdrLen, (uint16_t)u4SetBufferLen,
+		     wlanMonTxDoneCb, MSDU_RATE_MODE_AUTO);
+
+	nicTxConfigPktControlFlag(prMsduInfo, MSDU_CONTROL_FLAG_FORCE_TX, TRUE);
+	nicTxEnqueueMsdu(prAdapter, prMsduInfo);
+
+	*pu4SetInfoLen = u4SetBufferLen;
+	return WLAN_STATUS_SUCCESS;
+}
 #endif
 
 #if CFG_SUPPORT_MSP

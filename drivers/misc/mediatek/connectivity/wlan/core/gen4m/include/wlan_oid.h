@@ -3892,6 +3892,10 @@ wlanoidSetHS20Info(IN struct ADAPTER *prAdapter,
 #endif /* CFG_SUPPORT_PASSPOINT */
 
 #if CFG_SUPPORT_SNIFFER
+uint32_t wlanoidSendRawMonFrame(IN struct ADAPTER *prAdapter,
+				IN void *pvSetBuffer,
+				IN uint32_t u4SetBufferLen,
+				OUT uint32_t *pu4SetInfoLen);
 uint32_t wlanoidSetMonitor(IN struct ADAPTER *prAdapter,
 			   IN void *pvSetBuffer,
 			   IN uint32_t u4SetBufferLen,

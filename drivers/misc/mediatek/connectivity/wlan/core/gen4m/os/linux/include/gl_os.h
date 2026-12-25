@@ -820,8 +820,17 @@ struct GLUE_INFO {
 
 #if CFG_SUPPORT_SNIFFER
 	u_int8_t fgIsEnableMon;
+	u_int8_t fgIsMonCfg80211;
 	struct net_device *prMonDevHandler;
 	struct work_struct monWork;
+	struct work_struct monTxWork;
+	struct sk_buff_head monTxQueue;
+	uint8_t ucMonBand;
+	uint8_t ucMonPriChannel;
+	uint8_t ucMonChannelWidth;
+	uint8_t ucMonSco;
+	uint8_t ucMonChannelS1;
+	uint8_t ucMonChannelS2;
 #endif
 
 	int32_t i4RssiCache[BSSID_NUM];
@@ -1496,6 +1505,10 @@ int set_nan_handler(struct net_device *netdev, uint32_t ucEnable);
 
 #if CFG_ENABLE_UNIFY_WIPHY
 const struct net_device_ops *wlanGetNdevOps(void);
+#if CFG_SUPPORT_SNIFFER
+const struct net_device_ops *wlanGetMonNdevOps(void);
+void wlanMonSetupFree(struct net_device *prDev);
+#endif
 #endif
 
 #if CFG_MTK_ANDROID_WMT

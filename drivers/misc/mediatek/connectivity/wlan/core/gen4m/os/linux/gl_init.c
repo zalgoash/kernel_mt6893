@@ -159,7 +159,12 @@ module_param_named(ap, gprifnameap, charp, 0000);
 #endif /* CFG_DRIVER_INF_NAME_CHANGE */
 
 #if CFG_SUPPORT_SNIFFER
+#include <net/ieee80211_radiotap.h>
+#include <asm/unaligned.h>
 #define NIC_MONITOR_INF_NAME	"radiotap%d"
+int mtk_cfg_set_monitor_channel(struct wiphy *wiphy,
+				struct cfg80211_chan_def *chandef);
+const struct net_device_ops *wlanGetMonNdevOps(void);
 #endif
 
 uint8_t aucDebugModule[DBG_MODULE_NUM];
@@ -732,6 +737,9 @@ static struct cfg80211_ops mtk_cfg_ops = {
 	.add_virtual_intf = mtk_cfg_add_iface,
 	.del_virtual_intf = mtk_cfg_del_iface,
 	.change_virtual_intf = mtk_cfg_change_iface,
+#if CFG_SUPPORT_SNIFFER
+	.set_monitor_channel = mtk_cfg_set_monitor_channel,
+#endif
 	.add_key = mtk_cfg_add_key,
 	.get_key = mtk_cfg_get_key,
 	.del_key = mtk_cfg_del_key,
@@ -2389,10 +2397,36 @@ static int wlanStop(struct net_device *prDev)
 }				/* end of wlanStop() */
 
 #if CFG_SUPPORT_SNIFFER
+static void wlanMonApplyFwCfg(struct GLUE_INFO *prGlueInfo, u_int8_t fgEnable)
+{
+	struct PARAM_CUSTOM_MONITOR_SET_STRUCT rMonitorSetInfo;
+	uint32_t u4BufLen = 0;
+
+	kalMemZero(&rMonitorSetInfo, sizeof(rMonitorSetInfo));
+	rMonitorSetInfo.ucEnable = fgEnable ? 1 : 0;
+	rMonitorSetInfo.ucBand = prGlueInfo->ucMonBand ? prGlueInfo->ucMonBand : BAND_2G4;
+	rMonitorSetInfo.ucPriChannel = prGlueInfo->ucMonPriChannel ? prGlueInfo->ucMonPriChannel : 1;
+	rMonitorSetInfo.ucChannelWidth = prGlueInfo->ucMonChannelWidth;
+	rMonitorSetInfo.ucSco = prGlueInfo->ucMonSco;
+	rMonitorSetInfo.ucChannelS1 = prGlueInfo->ucMonChannelS1;
+	rMonitorSetInfo.ucChannelS2 = prGlueInfo->ucMonChannelS2;
+
+	kalIoctl(prGlueInfo, wlanoidSetMonitor, &rMonitorSetInfo,
+		 sizeof(rMonitorSetInfo), FALSE, FALSE, TRUE, &u4BufLen);
+}
+
 static int wlanMonOpen(struct net_device *prDev)
 {
-	ASSERT(prDev);
+	struct GLUE_INFO *prGlueInfo;
 
+	ASSERT(prDev);
+	prGlueInfo = *((struct GLUE_INFO **)netdev_priv(prDev));
+	if (prGlueInfo && prGlueInfo->fgIsMonCfg80211) {
+		WRITE_ONCE(prGlueInfo->fgIsEnableMon, TRUE);
+		wlanMonApplyFwCfg(prGlueInfo, TRUE);
+	}
+
+	netif_carrier_on(prDev);
 	netif_tx_start_all_queues(prDev);
 
 	return 0;		/* success */
@@ -2400,17 +2434,108 @@ static int wlanMonOpen(struct net_device *prDev)
 
 static int wlanMonStop(struct net_device *prDev)
 {
-	ASSERT(prDev);
+	struct GLUE_INFO *prGlueInfo;
 
+	ASSERT(prDev);
 	netif_tx_stop_all_queues(prDev);
+	netif_carrier_off(prDev);
+	prGlueInfo = *((struct GLUE_INFO **)netdev_priv(prDev));
+	if (prGlueInfo && prGlueInfo->fgIsMonCfg80211) {
+		WRITE_ONCE(prGlueInfo->fgIsEnableMon, FALSE);
+		wlanMonApplyFwCfg(prGlueInfo, FALSE);
+	}
 
 	return 0;		/* success */
+}
+
+static netdev_tx_t wlanMonHardStartXmit(struct sk_buff *prSkb,
+					 struct net_device *prDev)
+{
+	struct GLUE_INFO *prGlueInfo;
+	struct ieee80211_radiotap_header *rthdr;
+	uint16_t u2RtLen;
+
+	if (!prSkb || !prDev)
+		return NETDEV_TX_OK;
+
+	prGlueInfo = *((struct GLUE_INFO **)netdev_priv(prDev));
+	if (!prGlueInfo || !wlanIsDriverReady(prGlueInfo) ||
+	    !READ_ONCE(prGlueInfo->fgIsEnableMon)) {
+		dev_kfree_skb(prSkb);
+		return NETDEV_TX_OK;
+	}
+
+	if (prSkb->len < sizeof(*rthdr) + 10) {
+		dev_kfree_skb(prSkb);
+		return NETDEV_TX_OK;
+	}
+
+	rthdr = (struct ieee80211_radiotap_header *)prSkb->data;
+	u2RtLen = get_unaligned_le16(&rthdr->it_len);
+	if (u2RtLen < sizeof(*rthdr) || prSkb->len < u2RtLen + 10 ||
+	    prSkb->len - u2RtLen > 2350) {
+		dev_kfree_skb(prSkb);
+		return NETDEV_TX_OK;
+	}
+
+	skb_pull(prSkb, u2RtLen);
+
+	if (skb_queue_len(&prGlueInfo->monTxQueue) >= 64) {
+		prDev->stats.tx_dropped++;
+		dev_kfree_skb(prSkb);
+		return NETDEV_TX_OK;
+	}
+
+	prDev->stats.tx_packets++;
+	prDev->stats.tx_bytes += prSkb->len;
+	skb_queue_tail(&prGlueInfo->monTxQueue, prSkb);
+	schedule_work(&prGlueInfo->monTxWork);
+
+	return NETDEV_TX_OK;
+}
+
+static void wlanMonTxWorkHandler(struct work_struct *work)
+{
+	struct GLUE_INFO *prGlueInfo = container_of(work, struct GLUE_INFO, monTxWork);
+	struct sk_buff *prSkb;
+	uint32_t u4BufLen = 0;
+
+	while ((prSkb = skb_dequeue(&prGlueInfo->monTxQueue)) != NULL) {
+		if (wlanIsDriverReady(prGlueInfo) && READ_ONCE(prGlueInfo->fgIsEnableMon)) {
+			kalIoctl(prGlueInfo, wlanoidSendRawMonFrame,
+				 prSkb->data, prSkb->len,
+				 FALSE, FALSE, TRUE, &u4BufLen);
+		}
+		dev_kfree_skb(prSkb);
+	}
 }
 
 static const struct net_device_ops wlan_mon_netdev_ops = {
 	.ndo_open = wlanMonOpen,
 	.ndo_stop = wlanMonStop,
+	.ndo_start_xmit = wlanMonHardStartXmit,
 };
+
+static void wlanMonPrivDestructor(struct net_device *prDev)
+{
+	if (prDev && prDev->ieee80211_ptr) {
+		kfree(prDev->ieee80211_ptr);
+		prDev->ieee80211_ptr = NULL;
+	}
+}
+
+void wlanMonSetupFree(struct net_device *prDev)
+{
+	if (!prDev)
+		return;
+	prDev->needs_free_netdev = true;
+	prDev->priv_destructor = wlanMonPrivDestructor;
+}
+
+const struct net_device_ops *wlanGetMonNdevOps(void)
+{
+	return &wlan_mon_netdev_ops;
+}
 
 void wlanMonWorkHandler(struct work_struct *work)
 {
@@ -2445,6 +2570,7 @@ void wlanMonWorkHandler(struct work_struct *work)
 			ARPHRD_IEEE80211_RADIOTAP;
 		prGlueInfo->prMonDevHandler->netdev_ops =
 			&wlan_mon_netdev_ops;
+		wlanMonSetupFree(prGlueInfo->prMonDevHandler);
 		netif_carrier_off(prGlueInfo->prMonDevHandler);
 		netif_tx_stop_all_queues(prGlueInfo->prMonDevHandler);
 		kalResetStats(prGlueInfo->prMonDevHandler);
@@ -2458,9 +2584,12 @@ void wlanMonWorkHandler(struct work_struct *work)
 		DBGLOG(INIT, INFO,
 		       "wlanMonWorkHandler: Registered prMonDevHandler context DONE.\n");
 	} else {
-		if (prGlueInfo->prMonDevHandler) {
-			unregister_netdev(prGlueInfo->prMonDevHandler);
-			prGlueInfo->prMonDevHandler = NULL;
+		struct net_device *prMonDev = READ_ONCE(prGlueInfo->prMonDevHandler);
+
+		if (prMonDev) {
+			WRITE_ONCE(prGlueInfo->prMonDevHandler, NULL);
+			synchronize_net();
+			unregister_netdev(prMonDev);
 			DBGLOG(INIT, INFO,
 			       "wlanMonWorkHandler: unRegistered prMonDevHandler context DONE.\n");
 		}
@@ -2842,12 +2971,17 @@ static void wlanNetUnregister(struct wireless_dev *prWdev)
 #endif
 
 #if CFG_SUPPORT_SNIFFER
-	if (prGlueInfo->prMonDevHandler) {
-		unregister_netdev(prGlueInfo->prMonDevHandler);
-		/* FIXME: Why not free_netdev()? */
-		prGlueInfo->prMonDevHandler = NULL;
-	}
 	prGlueInfo->fgIsEnableMon = FALSE;
+	cancel_work_sync(&prGlueInfo->monTxWork);
+	skb_queue_purge(&prGlueInfo->monTxQueue);
+	if (READ_ONCE(prGlueInfo->prMonDevHandler)) {
+		struct net_device *prMonDev = READ_ONCE(prGlueInfo->prMonDevHandler);
+
+		WRITE_ONCE(prGlueInfo->prMonDevHandler, NULL);
+		prGlueInfo->fgIsMonCfg80211 = FALSE;
+		synchronize_net();
+		unregister_netdev(prMonDev);
+	}
 #endif
 
 }				/* end of wlanNetUnregister() */
@@ -3136,6 +3270,10 @@ static void wlanCreateWirelessDevice(void)
 				    BIT(NL80211_IFTYPE_P2P_CLIENT) |
 				    BIT(NL80211_IFTYPE_P2P_GO) |
 				    BIT(NL80211_IFTYPE_STATION);
+#if CFG_SUPPORT_SNIFFER
+	prWiphy->interface_modes |= BIT(NL80211_IFTYPE_MONITOR);
+	prWiphy->software_iftypes |= BIT(NL80211_IFTYPE_MONITOR);
+#endif
 	prWiphy->software_iftypes |= BIT(NL80211_IFTYPE_P2P_DEVICE);
 	prWiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
 	prWiphy->flags |= WIPHY_FLAG_HAVE_AP_SME;
@@ -3504,6 +3642,8 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 
 #if CFG_SUPPORT_SNIFFER
 	INIT_WORK(&(prGlueInfo->monWork), wlanMonWorkHandler);
+	INIT_WORK(&(prGlueInfo->monTxWork), wlanMonTxWorkHandler);
+	skb_queue_head_init(&prGlueInfo->monTxQueue);
 #endif
 
 	prGlueInfo->ePowerState = ParamDeviceStateD0;
