@@ -463,12 +463,15 @@ static ssize_t st21nfc_dev_read(
 
 	if (gpiod_get_value(st21nfc_dev->gpiod_irq) == 0) {
 		pr_info("%s : read called but no IRQ.\n", __func__);
+		mutex_lock(&st21nfc_dev->read_mutex);
 		memset(st21nfc_dev->buffer, 0x7E, count);
 		if (copy_to_user(buf, st21nfc_dev->buffer, count)) {
+			mutex_unlock(&st21nfc_dev->read_mutex);
 			pr_warn("%s : failed to copy to user space\n",
 				__func__);
 			return -EFAULT;
 		}
+		mutex_unlock(&st21nfc_dev->read_mutex);
 		return count;
 	}
 
@@ -507,6 +510,8 @@ static ssize_t st21nfc_dev_read(
 			;
 
 		if (idle > 0 && idle < HEADER_LENGTH) {
+			int first_ret = ret;
+
 			memmove(st21nfc_dev->buffer,
 				st21nfc_dev->buffer + idle, ret - idle);
 			ret = i2c_master_recv(st21nfc_dev->client,
@@ -517,17 +522,18 @@ static ssize_t st21nfc_dev_read(
 				mutex_unlock(&st21nfc_dev->read_mutex);
 				return ret;
 			}
-			ret = count;
+			ret = (first_ret - idle) + ret;
 		}
 	}
 #endif  // ST21NFCD_MTK
-	mutex_unlock(&st21nfc_dev->read_mutex);
 
 	if (ret < 0) {
+		mutex_unlock(&st21nfc_dev->read_mutex);
 		pr_err("%s: i2c_master_recv returned %d\n", __func__, ret);
 		return ret;
 	}
 	if (ret > count) {
+		mutex_unlock(&st21nfc_dev->read_mutex);
 		pr_err("%s: received too many bytes from i2c (%d)\n",
 			__func__, ret);
 		return -EIO;
@@ -539,6 +545,7 @@ static ssize_t st21nfc_dev_read(
 			st21nfc_dev, st21nfc_dev->buffer, ret);
 		/* change state only if a payload is detected, i.e. size > 0*/
 		if ((st21nfc_dev->r_state_current == ST21NFC_HEADER) &&
+			(ret >= 3) &&
 			(st21nfc_dev->buffer[2] > 0)) {
 			st21nfc_dev->r_state_current = ST21NFC_PAYLOAD;
 			if (enable_debug_log)
@@ -554,12 +561,18 @@ static ssize_t st21nfc_dev_read(
 #endif  // ST21NFCD_MTK
 
 	if (copy_to_user(buf, st21nfc_dev->buffer, ret)) {
+		mutex_unlock(&st21nfc_dev->read_mutex);
 		pr_warn("%s : failed to copy to user space\n", __func__);
 		return -EFAULT;
 	}
+	mutex_unlock(&st21nfc_dev->read_mutex);
 
 	return ret;
 }
+
+#ifdef KRNMTKLEGACY_I2C
+static DEFINE_MUTEX(st21nfc_dma_write_mutex);
+#endif
 
 static ssize_t st21nfc_dev_write(struct file *filp, const char __user *buf,
 	size_t count, loff_t *offset)
@@ -575,6 +588,9 @@ static ssize_t st21nfc_dev_write(struct file *filp, const char __user *buf,
 		pr_debug("%s : writing %zu bytes.\n", __func__, count);
 	}
 
+	if (count == 0)
+		return 0;
+
 	if (count > MAX_BUFFER_SIZE)
 		count = MAX_BUFFER_SIZE;
 
@@ -586,6 +602,7 @@ static ssize_t st21nfc_dev_write(struct file *filp, const char __user *buf,
 
 	/* Write data */
 #ifdef KRNMTKLEGACY_I2C
+	mutex_lock(&st21nfc_dma_write_mutex);
 	memcpy(I2CDMAWriteBuf, tmp, count);
 	st21nfc_dev->client->addr = (st21nfc_dev->client->addr & I2C_MASK_FLAG);
 
@@ -596,6 +613,7 @@ static ssize_t st21nfc_dev_write(struct file *filp, const char __user *buf,
 
 	ret = i2c_master_send(st21nfc_dev->client,
 		(unsigned char *)(uintptr_t)I2CDMAWriteBuf_pa, count);
+	mutex_unlock(&st21nfc_dma_write_mutex);
 #else
 	ret = i2c_master_send(st21nfc_dev->client, tmp, count);
 #endif
